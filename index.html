@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Word Search Solver — Web Worker Parallelized</title>
+<style>
+  :root{--accent:#7dd3fc;--muted:#94a3b8;--found:#16a34a;--candidate:#f59e0b;--mismatch:#ef4444;--extra:#7c3aed;--insert:#f97316;--cell-size:34px;color:#e6eef8;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,monospace}
+  body{background:#071027;margin:0;padding:18px;min-height:100vh}
+  .app{max-width:1100px;margin:0 auto;display:grid;grid-template-columns:420px 1fr;gap:18px;align-items:start}
+  .card{background:rgba(255,255,255,0.03);padding:14px;border-radius:12px}
+  h1{margin:0 0 8px 0;color:var(--accent);font-size:18px}
+  label{display:block;font-size:13px;color:var(--muted);margin-bottom:6px}
+  textarea,input,select,button{width:100%;box-sizing:border-box;padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.06);background:rgba(255,255,255,0.02);color:inherit;font-family:monospace}
+  textarea{min-height:110px;resize:vertical}
+  .controls{display:flex;gap:8px;margin-top:8px}
+  button{background:var(--accent);color:#072235;padding:8px 12px;border-radius:8px;border:none;cursor:pointer;font-weight:700}
+  button.ghost{background:transparent;border:1px solid rgba(255,255,255,0.04)}
+  .grid-wrap{overflow:auto;padding:10px;display:flex;gap:12px;align-items:flex-start}
+  .board{display:inline-grid;grid-auto-rows:var(--cell-size);grid-auto-columns:var(--cell-size);gap:4px}
+  .cell{width:var(--cell-size);height:var(--cell-size);display:flex;align-items:center;justify-content:center;font-weight:800;user-select:none;border-radius:6px;background:rgba(255,255,255,0.02);color:var(--accent)}
+  .cell.found{background:linear-gradient(90deg, rgba(16,185,129,0.12), rgba(16,185,129,0.04));color:var(--found)}
+  .cell.candidate{background:linear-gradient(90deg, rgba(245,158,11,0.12), rgba(245,158,11,0.03));color:var(--candidate)}
+  .cell.mismatch{outline:2px solid rgba(239,68,68,0.18);color:var(--mismatch);font-weight:900}
+  .cell.extra{outline:2px dashed rgba(124,58,237,0.18);color:var(--extra);font-weight:900}
+  .cell.insert{box-shadow:inset 0 0 0 2px rgba(249,115,22,0.06);color:var(--insert);font-weight:900}
+  .lists{display:flex;gap:12px;margin-top:12px}
+  .panel{flex:1;min-width:0;max-height:420px;overflow:auto;background:rgba(255,255,255,0.01);padding:10px;border-radius:8px}
+  .word-item{padding:8px;border-radius:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;cursor:pointer}
+  .word-item:hover{background:rgba(255,255,255,0.02)}
+  .found-badge{background:rgba(16,185,129,0.12);color:var(--found);padding:4px 8px;border-radius:999px;font-weight:700}
+  .notfound-badge{background:rgba(255,255,255,0.02);color:var(--muted);padding:4px 8px;border-radius:999px}
+  .candidates-list{margin-top:8px;padding:8px;border-radius:8px;background:rgba(255,255,255,0.01)}
+  .candidate-item{padding:6px;border-radius:6px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer}
+  .candidate-item:hover{background:rgba(255,255,255,0.02)}
+  .progress{margin-top:8px;color:var(--muted);font-size:13px}
+  footer{margin-top:12px;color:var(--muted);font-size:13px}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="card">
+    <h1>Parallel Word Search Solver (Workers)</h1>
+    <label>Grid (rows separated by newline)</label>
+    <textarea id="gridInput">Habdjjfksjahskd
+Abskdisadjsjdidj
+iacfsmartlcfsmkdt
+zzzzzzzzzzzzzzzz</textarea>
+
+    <label style="margin-top:8px">Words (comma or newline separated)</label>
+    <textarea id="wordsInput">ice, smart, supersad</textarea>
+
+    <div style="display:flex;gap:8px;margin-top:8px">
+      <div style="flex:1">
+        <label>Mode</label>
+        <select id="mode"><option value="lev">Levenshtein (fuzzy)</option><option value="hamming">Hamming</option></select>
+      </div>
+      <div style="width:110px"><label>Max distance</label><input id="maxDist" type="number" min="0" value="1"/></div>
+      <div style="width:120px"><label>Top candidates</label><input id="topK" type="number" min="1" value="12"/></div>
+    </div>
+
+    <div style="display:flex;gap:8px;margin-top:8px;align-items:center">
+      <button id="solveBtn">Solve</button>
+      <button id="cancelBtn" class="ghost" disabled>Cancel</button>
+      <button id="exampleBtn" class="ghost">Load Example</button>
+      <div style="flex:1">
+        <label>Workers (0 = auto)</label>
+        <input id="workerCount" type="number" min="0" value="0"/>
+      </div>
+    </div>
+
+    <div class="lists">
+      <div class="panel">
+        <strong>Found</strong><div id="foundList" style="margin-top:8px"></div>
+      </div>
+      <div class="panel">
+        <strong>Not Found</strong><div id="notFoundList" style="margin-top:8px"></div>
+        <div id="progress" class="progress"></div>
+      </div>
+    </div>
+
+    <footer>Parallelized scanning uses a worker pool. Use Cancel to stop a long search.</footer>
+  </div>
+
+  <div class="card">
+    <h1>Grid</h1>
+    <div class="grid-wrap">
+      <div id="boardContainer" style="min-width:260px"></div>
+      <div style="flex:1;min-width:240px">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <strong>Details</strong><div id="hoverInfo" style="color:var(--muted)">Hover a cell</div>
+        </div>
+        <div id="detailPanel" style="margin-top:8px;color:var(--muted)"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* Worker-enabled parallel candidate generator.
+   Approach:
+   - Build list of tasks: all (r,c,dirIndex) combos
+   - Slice tasks evenly across workerCount workers
+   - Each worker computes candidates for its slice and sends back results
+   - Main aggregates, sorts and displays top-K
+   - Bounded Levenshtein used (fast) and alignment returned for visualization
+*/
+
+// directions
+const DIRS = [
+  {dx:-1,dy:0,name:"N"}, {dx:-1,dy:1,name:"NE"}, {dx:0,dy:1,name:"E"}, {dx:1,dy:1,name:"SE"},
+  {dx:1,dy:0,name:"S"}, {dx:1,dy:-1,name:"SW"}, {dx:0,dy:-1,name:"W"}, {dx:-1,dy:-1,name:"NW"}
+];
+
+let grid = [], rows=0, cols=0, cellEls=[];
+let workers = [], workerPromises = [], workerResults = [];
+let cancelled = false;
+
+const gridInput = document.getElementById('gridInput');
+const wordsInput = document.getElementById('wordsInput');
+const solveBtn = document.getElementById('solveBtn');
+const cancelBtn = document.getElementById('cancelBtn');
+const exampleBtn = document.getElementById('exampleBtn');
+const workerCountInp = document.getElementById('workerCount');
+const modeSel = document.getElementById('mode');
+const maxDistInp = document.getElementById('maxDist');
+const topKInp = document.getElementById('topK');
+
+const boardContainer = document.getElementById('boardContainer');
+const foundList = document.getElementById('foundList');
+const notFoundList = document.getElementById('notFoundList');
+const progressEl = document.getElementById('progress');
+const hoverInfo = document.getElementById('hoverInfo');
+const detailPanel = document.getElementById('detailPanel');
+
+exampleBtn.addEventListener('click', ()=> {
+  gridInput.value = `Habdjjfksjahskd
+Abskdisadjsjdidj
+iacfsmartlcfsmkdt
+zzzzzzzzzzzzzzzz`;
+  wordsInput.value = `ice, smart, supersad`;
+  modeSel.value = 'lev';
+  maxDistInp.value = 1;
+  workerCountInp.value = 0;
+});
+
+solveBtn.addEventListener('click', solve);
+cancelBtn.addEventListener('click', cancel);
+
+function parseGrid(text){
+  const rowsArr = text.split(/\r?\n/).map(r => r.replace(/\r/g,''));
+  grid = rowsArr.map(r => r.split('').map(c=>c.toLowerCase()));
+  rows = grid.length;
+  cols = rows ? Math.max(...grid.map(r=>r.length)) : 0;
+  for (let r=0;r<rows;r++){
+    for (let c=grid[r].length;c<cols;c++) grid[r][c]=' ';
+  }
+}
+
+function renderGrid(){
+  boardContainer.innerHTML=''; cellEls=[];
+  const board=document.createElement('div'); board.className='board';
+  board.style.gridTemplateColumns = `repeat(${cols}, var(--cell-size))`;
+  board.style.gridTemplateRows = `repeat(${rows}, var(--cell-size))`;
+  for (let r=0;r<rows;r++){
+    for (let c=0;c<cols;c++){
+      const cell=document.createElement('div'); cell.className='cell'; cell.dataset.r=r; cell.dataset.c=c;
+      cell.textContent = grid[r][c]===' ' ? '' : grid[r][c].toUpperCase();
+      cell.title = `(${r+1},${c+1})`;
+      cell.addEventListener('mouseenter', ()=> hoverInfo.textContent = `(${r+1},${c+1}) — ${grid[r][c]}`);
+      cell.addEventListener('mouseleave', ()=> hoverInfo.textContent = 'Hover a cell');
+      board.appendChild(cell); cellEls.push(cell);
+    }
+  }
+  boardContainer.appendChild(board);
+}
+
+function clearHighlights(){
+  for (const el of cellEls) el.className='cell', el.innerHTML = el.textContent;
+  detailPanel.innerHTML='';
+}
+
+// exact straightline find (fast)
+function findAllExact(word){
+  const occ=[];
+  if (!word.length) return occ;
+  for (let r=0;r<rows;r++){
+    for (let c=0;c<cols;c++){
+      if (grid[r][c] === word[0]){
+        for (const d of DIRS){
+          const path=[]; if (matchFrom(r,c,word,0,d,path)) occ.push({start:{r,c},end:path[path.length-1],dir:d.name,path:path.slice()});
+        }
+      }
+    }
+  }
+  return occ;
+}
+function matchFrom(r,c,word,i,dir,path){
+  if (r<0||r>=rows||c<0||c>=cols) return false;
+  if (grid[r][c] !== word[i]) return false;
+  path.push({r,c});
+  if (i === word.length-1) return true;
+  const nr=r+dir.dx, nc=c+dir.dy;
+  const ok = matchFrom(nr,nc,word,i+1,dir,path);
+  if (!ok){ path.pop(); return false; }
+  return true;
+}
+
+// main solve
+async function solve(){
+  cancelled = false;
+  clearHighlights();
+  const gtext = gridInput.value.trim();
+  if (!gtext){ alert('Paste your grid'); return; }
+  parseGrid(gtext);
+  renderGrid();
+  foundList.innerHTML=''; notFoundList.innerHTML=''; progressEl.textContent='';
+  const raws = wordsInput.value.split(/[,\\n]+/).map(s=>s.trim()).filter(Boolean);
+  const words = raws.map(w=>({disp:w, norm:w.replace(/\s+/g,'').toLowerCase()}));
+  const foundMap = {}; const notFound=[];
+  for (const w of words){
+    const occ = findAllExact(w.norm);
+    if (occ.length) foundMap[w.disp]=occ; else notFound.push(w);
+  }
+  renderFoundList(foundMap);
+  // render not-found and give each word an action to compute candidates (parallel)
+  renderNotFoundList(notFound);
+}
+
+// UI renderers for lists
+function renderFoundList(foundMap){
+  foundList.innerHTML='';
+  if (!Object.keys(foundMap).length){ foundList.innerHTML='<small>No exact matches</small>'; return; }
+  for (const [disp, arr] of Object.entries(foundMap)){
+    const item=document.createElement('div'); item.className='word-item';
+    item.innerHTML = `<div><strong>${disp}</strong><div style="color:var(--muted)">${arr.length} occurrence(s)</div></div><div><div class="found-badge">FOUND</div><div style="color:var(--muted);margin-top:6px">${formatOcc(arr[0])}</div></div>`;
+    item.addEventListener('click', ()=> { let idx=parseInt(item.dataset.idx||'0'); const occ=arr[idx%arr.length]; highlightPath(occ.path,'found'); item.dataset.idx=(idx+1)%arr.length;});
+    foundList.appendChild(item);
+  }
+}
+function formatOcc(occ){ return `(${occ.start.r+1},${occ.start.c+1}) → (${occ.end.r+1},${occ.end.c+1}) ${occ.dir}`; }
+
+function renderNotFoundList(notFoundArr){
+  notFoundList.innerHTML='';
+  if (!notFoundArr.length){ notFoundList.innerHTML='<small>All words found</small>'; return; }
+  for (const w of notFoundArr){
+    const item=document.createElement('div'); item.className='word-item';
+    item.innerHTML = `<div><strong>${w.disp}</strong><div style="color:var(--muted)">${w.norm}</div></div><div><div class="notfound-badge">NOT FOUND</div></div>`;
+    item.addEventListener('click', ()=> onRequestCandidates(item,w) );
+    notFoundList.appendChild(item);
+  }
+}
+
+// Called when user clicks a missing-word item to compute candidates
+async function onRequestCandidates(item, wordObj){
+  // toggle hide if already shown
+  if (item.candidatesShown){ const cl = item.querySelector('.candidates-list'); if (cl) cl.remove(); item.candidatesShown=false; clearHighlights(); return; }
+  // init UI
+  progressEl.textContent = '';
+  clearHighlights();
+  // decide worker count
+  let workerCount = parseInt(workerCountInp.value||'0',10);
+  if (workerCount <= 0){
+    workerCount = navigator.hardwareConcurrency || 2;
+  }
+  const mode = modeSel.value;
+  const maxDist = Math.max(0, parseInt(maxDistInp.value||'0',10));
+  const topK = Math.max(1, parseInt(topKInp.value||'12',10));
+  // build task list: every (r,c,dIndex)
+  const tasks = [];
+  for (let r=0;r<rows;r++) for (let c=0;c<cols;c++) for (let d=0; d<DIRS.length; d++) tasks.push({r,c,d});
+  if (!tasks.length){ alert('Board empty'); return; }
+  // chunk tasks per worker
+  const chunkSize = Math.ceil(tasks.length / workerCount);
+  const taskChunks = [];
+  for (let i=0;i<workerCount;i++){
+    const start = i*chunkSize, end = Math.min(tasks.length, start+chunkSize);
+    if (start < end) taskChunks.push(tasks.slice(start,end));
+  }
+  // create workers
+  createWorkerPool(workerCount);
+  cancelled = false;
+  cancelBtn.disabled = false;
+  solveBtn.disabled = true;
+
+  // collect promises
+  workerResults = [];
+  let completed = 0;
+  progressEl.textContent = `0 / ${taskChunks.length} worker results`;
+  const allCandidates = [];
+  const maxChecksGlobal = 100000; // per word overall budget guard
+  let checksSoFar = 0;
+
+  const promises = taskChunks.map((chunk, index) => new Promise((resolve) => {
+    if (cancelled){ resolve([]); return; }
+    const w = workers[index];
+    const payload = {
+      cmd: 'processChunk',
+      grid, rows, cols, chunk,
+      word: wordObj.norm, maxDist, mode,
+      minLen: Math.max(1, wordObj.norm.length - maxDist),
+      maxLen: wordObj.norm.length + maxDist,
+      maxChecksPerChunk: Math.ceil(maxChecksGlobal / taskChunks.length),
+      topK
+    };
+    const onMsg = (ev) => {
+      const data = ev.data;
+      if (data.cmd === 'chunkDone'){
+        completed++;
+        progressEl.textContent = `${completed} / ${taskChunks.length} worker results`;
+        w.removeEventListener('message', onMsg);
+        resolve(data.candidates || []);
+      }
+    };
+    w.addEventListener('message', onMsg);
+    w.postMessage(payload);
+  }));
+
+  // collect all results
+  const chunkedResults = await Promise.all(promises);
+  // flatten and sort
+  let results = [].concat(...chunkedResults);
+  results.sort((a,b)=> a.dist - b.dist || a.string.length - b.string.length || a.start.r - b.start.r || a.start.c - b.start.c);
+  results = results.slice(0, topK);
+  // display results
+  const container = document.createElement('div'); container.className='candidates-list';
+  if (!results.length) container.innerHTML = '<small>No candidates found (constraints tight or board too large — try raising Max distance or Top K)</small>';
+  else {
+    container.innerHTML = `<small>Top ${results.length} candidates</small>`;
+    for (const cand of results){
+      const el = document.createElement('div'); el.className='candidate-item';
+      el.innerHTML = `<div style="min-width:0"><strong>${cand.string.toUpperCase()}</strong> <small style="margin-left:6px">[${cand.dir}] (${cand.start.r+1},${cand.start.c+1})</small></div><div class="small">${cand.dist} edits</div>`;
+      el.addEventListener('click', (ev)=>{ ev.stopPropagation(); highlightCandidateWithEdits(cand, wordObj.norm); });
+      container.appendChild(el);
+    }
+  }
+  item.appendChild(container); item.candidatesShown = true;
+
+  // cleanup
+  cancelBtn.disabled = true;
+  solveBtn.disabled = false;
+  progressEl.textContent = `Done — ${results.length} candidates`;
+  destroyWorkerPool();
+}
+
+// Web worker pool creation / teardown
+function createWorkerPool(n){
+  destroyWorkerPool();
+  for (let i=0;i<n;i++){
+    const wb = createWorker();
+    workers.push(wb);
+  }
+}
+function destroyWorkerPool(){
+  for (const w of workers) w.terminate();
+  workers = [];
+}
+
+// cancel
+function cancel(){
+  cancelled = true;
+  progressEl.textContent = 'Cancelled';
+  destroyWorkerPool();
+  cancelBtn.disabled = true;
+  solveBtn.disabled = false;
+}
+
+// highlight path
+function highlightPath(path, role='found'){
+  clearHighlights();
+  for (const p of path){
+    const el = cellEls[p.r*cols + p.c];
+    if (!el) continue;
+    if (role === 'found') el.classList.add('found'); else el.classList.add('candidate');
+  }
+}
+
+// highlight candidate + show edits (ops) returned by worker
+function highlightCandidateWithEdits(candidate, targetWord){
+  clearHighlights();
+  const coords = candidate.coords;
+  for (const p of coords){
+    const el = cellEls[p.r*cols + p.c]; if (el) el.classList.add('candidate');
+  }
+  // ops array — returned as simple objects
+  const ops = candidate.ops;
+  const insertPositions = [];
+  for (const op of ops){
+    if (op.type === 'sub'){
+      const p = coords[op.bIdx];
+      const el = cellEls[p.r*cols + p.c]; if (el) el.classList.add('mismatch');
+    } else if (op.type === 'del'){
+      const p = coords[op.bIdx];
+      const el = cellEls[p.r*cols + p.c]; if (el) el.classList.add('extra');
+    } else if (op.type === 'ins'){
+      const insertAt = Math.min(coords.length-1, Math.max(0, op.bIdx+1));
+      const p = coords[insertAt];
+      const el = cellEls[p.r*cols + p.c]; if (el) { el.classList.add('insert'); insertPositions.push({pos:insertAt,char:op.aChar}); }
+    }
+  }
+  // detail
+  let html = `<div><strong>Candidate:</strong> ${candidate.string.toUpperCase()} — edits: ${candidate.dist}</div>`;
+  html += `<div style="color:var(--muted);margin-top:6px"><strong>Ops:</strong> ${ops.map(op=>{
+    if (op.type==='match') return op.aChar;
+    if (op.type==='sub') return `${op.bChar}->${op.aChar}`;
+    if (op.type==='del') return `${op.bChar}(extra)`;
+    if (op.type==='ins') return `${op.aChar}(missing)`;
+  }).join(' | ')}</div>`;
+  if (insertPositions.length) html += `<div style="color:var(--muted);margin-top:6px"><strong>Insert at cells (approx):</strong> ${insertPositions.map(p=>`cell ${p.pos+1}: '${p.char.toUpperCase()}'`).join(', ')}</div>`;
+  detailPanel.innerHTML = html;
+}
+
+// create a worker from a blob that contains the worker code (keeps single-file)
+function createWorker(){
+  const workerCode = `
+
+  const DIRS = ${JSON.stringify(DIRS)};
+
+  onmessage = function(ev){
+    const msg = ev.data;
+    if (msg.cmd === 'processChunk'){
+      const grid = msg.grid;
+      const rows = msg.rows;
+      const cols = msg.cols;
+      const chunk = msg.chunk; // array of {r,c,d}
+      const word = msg.word;
+      const maxDist = msg.maxDist;
+      const mode = msg.mode;
+      const minLen = msg.minLen;
+      const maxLen = msg.maxLen;
+      const maxChecks = msg.maxChecksPerChunk || 50000;
+      const topK = msg.topK || 12;
+
+      const results = [];
+      let checks = 0;
+
+      for (let t=0;t<chunk.length;t++){
+        if (checks++ > maxChecks) break;
+        const task = chunk[t];
+        const r0 = task.r, c0 = task.c, dIdx = task.d;
+        const d = DIRS[dIdx];
+        // build substrings incrementally up to maxLen
+        let rr = r0, cc = c0;
+        let s = '', coords = [];
+        for (let L=1; L<=maxLen; L++){
+          if (rr<0||rr>=rows||cc<0||cc>=cols) break;
+          s += grid[rr][cc];
+          coords.push({r:rr,c:cc});
+          rr += d.dx; cc += d.dy;
+          if (s.length < minLen) continue;
+          if (mode === 'hamming'){
+            if (s.length !== word.length) continue;
+            const mismatches = [];
+            for (let i=0;i<s.length;i++) if (s[i] !== word[i]) mismatches.push(i);
+            results.push({string:s, start:{r:r0,c:c0}, dir:d.name, dist:mismatches.length, coords: coords.slice(), mismatchPositions:mismatches, ops: mismatches.map(i=>({type:'sub', aChar: word[i], bChar:s[i], aIdx:i, bIdx:i}))});
+          } else {
+            // bounded levenshtein
+            const dist = levenshteinDistanceBounded(word, s, maxDist);
+            if (dist !== -1){
+              const ops = levenshteinAlignment(word, s);
+              results.push({string:s, start:{r:r0,c:c0}, dir:d.name, dist, coords: coords.slice(), ops});
+            }
+          }
+        }
+      }
+
+      // sort & trim
+      results.sort((a,b)=> a.dist - b.dist || a.string.length - b.string.length || a.start.r - b.start.r || a.start.c - b.start.c);
+      const out = results.slice(0, topK);
+      postMessage({cmd:'chunkDone', candidates: out});
+    }
+  };
+
+  // Bounded Levenshtein (Ukkonen-like) — returns distance <= maxDist or -1
+  function levenshteinDistanceBounded(a,b,maxDist){
+    const m = a.length, n = b.length;
+    if (Math.abs(m-n) > maxDist) return -1;
+    let prev = new Array(n+1), cur = new Array(n+1);
+    for (let j=0;j<=n;j++) prev[j]=j;
+    for (let i=1;i<=m;i++){
+      cur[0]=i;
+      const from = Math.max(1, i - maxDist);
+      const to   = Math.min(n, i + maxDist);
+      if (from>1) cur[from-1]=1e9;
+      let minRow = 1e9;
+      for (let j=from;j<=to;j++){
+        const cost = a[i-1] === b[j-1] ? 0 : 1;
+        const sub = prev[j-1] + cost;
+        const ins = cur[j-1] + 1;
+        const del = prev[j] + 1;
+        const val = Math.min(sub, ins, del);
+        cur[j] = val;
+        if (val < minRow) minRow = val;
+      }
+      if (minRow > maxDist) return -1;
+      const tmp = prev; prev = cur; cur = tmp;
+    }
+    const distance = prev[n];
+    return distance <= maxDist ? distance : -1;
+  }
+
+  // full alignment DP + backtrack (a=word, b=substring)
+  function levenshteinAlignment(a,b){
+    const m=a.length, n=b.length;
+    const D = Array.from({length:m+1}, ()=> new Array(n+1));
+    for (let i=0;i<=m;i++) D[i][0]=i;
+    for (let j=0;j<=n;j++) D[0][j]=j;
+    for (let i=1;i<=m;i++){
+      for (let j=1;j<=n;j++){
+        const cost = a[i-1]===b[j-1]?0:1;
+        D[i][j] = Math.min(D[i-1][j-1]+cost, D[i-1][j]+1, D[i][j-1]+1);
+      }
+    }
+    let i=m, j=n; const ops=[];
+    while (i>0 || j>0){
+      if (i>0 && j>0 && D[i][j] === D[i-1][j-1] + (a[i-1]===b[j-1]?0:1)){
+        const type = (a[i-1]===b[j-1]) ? 'match' : 'sub';
+        ops.push({type, aChar:a[i-1], bChar:b[j-1], aIdx:i-1, bIdx:j-1});
+        i--; j--;
+      } else if (i>0 && D[i][j] === D[i-1][j] + 1){
+        ops.push({type:'ins', aChar:a[i-1], bChar:null, aIdx:i-1, bIdx:j-1});
+        i--;
+      } else {
+        ops.push({type:'del', aChar:null, bChar:b[j-1], aIdx:i-1, bIdx:j-1});
+        j--;
+      }
+    }
+    ops.reverse();
+    return ops;
+  }
+  `;
+  const blob = new Blob([workerCode], {type:'application/javascript'});
+  const url = URL.createObjectURL(blob);
+  const w = new Worker(url);
+  // revoke url when terminated (not done here — terminated on destroy)
+  return w;
+}
+
+// init small
+(function init(){
+  parseGrid(gridInput.value || '');
+  renderGrid();
+})();
+</script>
+</body>
+</html>
